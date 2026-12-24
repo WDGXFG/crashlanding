@@ -698,6 +698,7 @@ function receive(d){
   const a = others.get(d.id);
   a.seen = clock.elapsedTime;
   nameTag(a, cleanName(d.n) || 'Bug');
+  a.pid = typeof d.p === 'string' ? d.p : '';
   if (Array.isArray(d.cos) && valid(d.cos[0],HATS) && valid(d.cos[1],FLAGS) && a.cos !== d.cos.join()) { dress(a, d.cos[0], d.cos[1], d.cos[2], valid(d.cos[3],FACES) ? d.cos[3] : 0, valid(d.cos[4],TAILS) ? d.cos[4] : 0, d.cos[5] === 1); a.cos = d.cos.join(); }
   const first = !a.goal;
   a.goal = d;
@@ -726,8 +727,8 @@ function glide(a, k){
     placeArm(a.arms[i], from, a.paws[i].position);
   });
 }
-// ---------- voice chat: private rooms only, encrypted, mic off until you turn it on ----------
-let voiceKey = null, micStream = null, micNode = null, micBusy = false;
+// ---------- voice chat: every room, mic off until you turn it on, MUTE silences everyone ----------
+let muted = false, voiceKey = null, micStream = null, micNode = null, micBusy = false;
 const playAt = new Map();
 const b64 = u => btoa(String.fromCharCode(...u)), unb64 = t => Uint8Array.from(atob(t), c => c.charCodeAt(0));
 const squash = x => Math.round((Math.sign(x)*Math.log1p(255*Math.min(1,Math.abs(x)))/Math.log(256))*127) + 128;
@@ -747,7 +748,7 @@ async function sendVoice(input){
   send({id:myId, since, v:b64(new Uint8Array(data)), iv:b64(iv)});
 }
 async function hear(d){
-  if (!voiceKey || !ac) return;
+  if (muted || !voiceKey || !ac || !others.has(d.id)) return; // only players you can see
   try {
     const raw = new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM', iv:unb64(d.iv)}, voiceKey, unb64(d.v)));
     if (!raw.length) return;
@@ -774,9 +775,76 @@ async function toggleMic(){
     micNode = ac.createScriptProcessor(4096, 1, 1);
     micNode.onaudioprocess = e => sendVoice(e.inputBuffer.getChannelData(0));
     ac.createMediaStreamSource(micStream).connect(micNode); micNode.connect(ac.destination);
-    status.textContent = voiceKey ? 'Mic ON' : 'Mic on, but voice needs a private code (6+)';
+    status.textContent = 'Mic ON';
   } catch (e) { status.textContent = 'Mic blocked by the browser'; }
   micBusy = false;
+}
+
+// report button: the reported player is blocked right away for you (no voice, body, names or messages).
+// To get reports in Discord, set up worker.js and paste its address here (no slash at the end).
+// Never paste a Discord webhook in this file: anyone playing could read it.
+const SERVER = '';
+let pid = ''; // this device's ban ID
+try { pid = localStorage.getItem('slopPid') || ''; } catch (e) {}
+if (!/^[a-f0-9]{32}$/.test(pid)) {
+  pid = [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2,'0')).join('');
+  try { localStorage.setItem('slopPid', pid); } catch (e) {}
+}
+let banned = new Set();
+const BAN_TEXT = 'You are banned from multiplayer. You can still play solo.';
+async function loadBans(){
+  if (!SERVER) return;
+  try {
+    const list = (await (await fetch(SERVER + '/bans', {cache:'no-store', signal:AbortSignal.timeout?.(4000)})).json()).bans;
+    if (Array.isArray(list)) banned = new Set(list);
+  } catch (e) { return; }
+  for (const [id,a] of [...others]) if (banned.has(a.pid)) { blocked.add(id); drop(id); }
+  if (banned.has(pid) && client) { send({id:myId, bye:1}); client.end(true); client = null; settled = false; [...others.keys()].forEach(drop); status.textContent = BAN_TEXT; }
+}
+setInterval(loadBans, 60000);
+const blocked = new Set(), REASONS = ['Mean voice chat', 'Bad name', 'Bad messages', 'Cheating or other'];
+let reporting = null, reportTimes = [];
+async function sendReport(who, reason){
+  const report = {reported:who.name, reportedPid:who.pid, reason, by:myName, room:joined, time:new Date().toISOString()};
+  try { // keep the last 20 on this device too
+    const old = JSON.parse(localStorage.getItem('slopReports')) || [];
+    localStorage.setItem('slopReports', JSON.stringify([...old, report].slice(-20)));
+  } catch (e) {}
+  reportTimes = reportTimes.filter(t => Date.now() - t < 600000);
+  if (!SERVER || reportTimes.length >= 5) return false;
+  reportTimes.push(Date.now());
+  try { return (await fetch(SERVER + '/report', {method:'POST', headers:{'Content-Type':'application/json', Accept:'application/json'}, body:JSON.stringify(report)})).ok; }
+  catch (e) { return false; }
+}
+async function reportPress(t){
+  if (t === 'DEL' || t === 'REPORT') { reporting = null; return drawScreen(); }
+  const n = +t - 1;
+  if (!reporting.who) {
+    if (reporting.list[n]) reporting.who = reporting.list[n];
+    return drawScreen();
+  }
+  if (!REASONS[n]) return;
+  const who = reporting.who;
+  reporting = null;
+  blocked.add(who.id); drop(who.id);
+  status.textContent = 'Blocked ' + who.name + '.'; drawScreen();
+  if (await sendReport(who, REASONS[n])) status.textContent = 'Reported and blocked ' + who.name + '.';
+}
+function openReport(){
+  naming = false;
+  reporting = {who:null, list:[...others].map(([id,a]) => ({id, name:a.name || 'Bug', pid:a.pid || ''}))};
+  drawScreen();
+}
+function drawReport(g){
+  g.fillStyle = '#3a1420'; g.fillRect(0,0,880,420);
+  g.fillStyle = '#d8364f'; g.fillRect(0,0,880,72);
+  g.textBaseline = 'middle'; g.textAlign = 'left'; g.fillStyle = '#fff';
+  g.font = 'bold 38px sans-serif'; g.fillText(reporting.who ? 'WHY? ' + reporting.who.name : 'REPORT A PLAYER', 28,38, 820);
+  g.font = 'bold 34px sans-serif';
+  const rows = reporting.who ? REASONS : reporting.list.map(p => p.name);
+  rows.forEach((text,i) => g.fillText((i+1) + '.  ' + text, 40 + Math.floor(i/5)*420, 120 + (i%5)*52, 390));
+  if (!rows.length) g.fillText('No other players here.', 40,120);
+  g.font = '28px sans-serif'; g.fillStyle = '#ffc0c8'; g.fillText('Press a number.  DEL to cancel.', 40,392);
 }
 
 // relay server: every device talks to the server, never directly to each other
@@ -799,20 +867,28 @@ async function join(n){
   if (code.length < 3) { status.textContent = 'Use at least 3 letters or numbers.'; return; }
   const mine = ++attempt;
   client?.end(true); client = null; present.clear(); [...others.keys()].forEach(drop);
+  await loadBans();
+  if (mine !== attempt) return;
+  if (banned.has(pid)) { status.textContent = BAN_TEXT; return; }
   status.textContent = 'Step 1: loading multiplayer...';
   try { await loadRelay(); } catch (e) { status.textContent = 'Step 1 failed. Press Join again.'; return; }
   if (mine !== attempt) return;
   myId = myId || Math.random().toString(36).slice(2,10);
   joined = code; voiceKey = null;
-  if (code.startsWith(PUBLIC)) topic = 'sloppersvr-k4x9/' + code;
-  else {
+  if (code.startsWith(PUBLIC)) {
+    topic = 'sloppersvr-k4x9/' + code;
+    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('sloppers-voice:' + code));
+    const key = await crypto.subtle.importKey('raw', bytes.slice(0,16), 'AES-GCM', false, ['encrypt','decrypt']);
+    if (mine !== attempt) return;
+    voiceKey = key; // public rooms are open to anyone, so this is not private
+  } else {
     const enc = new TextEncoder();
     const base = await crypto.subtle.importKey('raw', enc.encode(code), 'PBKDF2', false, ['deriveBits']);
     const bits = new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2', hash:'SHA-256', salt:enc.encode('sloppers-room'), iterations:150000}, base, 384));
     const key = await crypto.subtle.importKey('raw', bits.slice(16), 'AES-GCM', false, ['encrypt','decrypt']);
     if (mine !== attempt) return;
     topic = 'sloppersvr-k4x9/p/' + [...bits.slice(0,16)].map(b => b.toString(16).padStart(2,'0')).join('');
-    if (code.length >= 6) voiceKey = key;
+    voiceKey = key;
   }
   status.textContent = 'Step 2: reaching the relay...';
   const c = window.mqtt.connect('wss://broker.emqx.io:8084/mqtt', {connectTimeout:10000, reconnectPeriod:3000});
@@ -841,6 +917,8 @@ async function join(n){
     if (isNew && present.size >= 40) return;
     present.set(d.id, {seen:Date.now(), since:Number(d.since) || 0});
     if (isNew && settled) showRoom();
+    if (banned.has(d.p)) { blocked.add(d.id); drop(d.id); }
+    if (blocked.has(d.id)) return;
     if (d.head) receive(d);
     if (d.cmd !== undefined && settled) obey(d);
     if (d.msg !== undefined && settled) shoutIn(d);
@@ -1044,6 +1122,7 @@ function panelTexture(parent, w, h, px, py){
 const screen = panelTexture(pad, 0.88,0.42, 880,420); screen.mesh.position.set(0,0.45,-0.045);
 function drawScreen(){
   const g = screen.g;
+  if (reporting) { drawReport(g); screen.tex.needsUpdate = true; return; }
   const card = (x,y,w,h,colour) => { g.fillStyle = colour; g.beginPath(); g.roundRect(x,y,w,h,18); g.fill(); };
   const back = g.createLinearGradient(0,0,0,420);
   back.addColorStop(0,'#10203a'); back.addColorStop(1,'#060b16');
@@ -1079,7 +1158,7 @@ function key(t, x, y, w=0.08, parent=board, label=t){
 }
 ['1234567890','QWERTYUIOP','ASDFGHJKL','ZXCVBNM'].forEach((row,r) =>
   [...row].forEach((t,i) => key(t, (i-(row.length-1)/2)*0.092, 0.17 - r*0.09)));
-key('NAME', -0.375,-0.2, 0.13); key('GENDER', 0.4,-0.2, 0.13); key('DEL', -0.2,-0.2, 0.18); key('MIC', -0.02,-0.2, 0.14); key('ENTER', 0.2,-0.2, 0.26);
+key('REPORT', -0.4,-0.1, 0.13); key('MUTE', 0.4,-0.1, 0.13); key('NAME', -0.375,-0.2, 0.13); key('GENDER', 0.4,-0.2, 0.13); key('DEL', -0.2,-0.2, 0.18); key('MIC', -0.02,-0.2, 0.14); key('ENTER', 0.2,-0.2, 0.26);
 
 // wardrobe: buttons plus a model that shows your back
 const closet = new THREE.Group(); closet.position.set(1.15,1.1,-1.1); closet.rotation.y = -0.7; scene.add(closet);
@@ -1164,9 +1243,11 @@ function press(t){
     bump('outfit');
     return wear();
   }
+  if (t === 'REPORT' && !reporting) return openReport();
+  if (reporting && !/^(MIC|MUTE|GENDER|PREV|NEXT|BUY|TYPE)$/.test(t)) return reportPress(t);
   if (t === 'GENDER') { myCos[5] = myCos[5] ? 0 : 1; wear(); showItem(); return drawScreen(); }
   if (t === 'NAME') { naming = !naming; nameDraft = ''; return drawScreen(); }
-  if (naming && t !== 'MIC' && !/^(PREV|NEXT|BUY|TYPE)$/.test(t)) {
+  if (naming && t !== 'MIC' && t !== 'MUTE' && !/^(PREV|NEXT|BUY|TYPE)$/.test(t)) {
     if (t === 'ENTER') { setName(nameDraft); naming = false; }
     else nameDraft = t === 'DEL' ? nameDraft.slice(0,-1) : (nameDraft + (nameDraft ? t.toLowerCase() : t)).slice(0,12);
     return drawScreen();
@@ -1174,6 +1255,7 @@ function press(t){
   if (t === 'ENTER') return join();
   if (t === 'PREV' || t === 'NEXT' || t === 'BUY' || t === 'TYPE') return shopPress(t);
   if (t === 'MIC') return toggleMic();
+  if (t === 'MUTE') { muted = !muted; status.textContent = muted ? 'Everyone is muted. Press MUTE to hear them.' : 'Voices on'; return; }
   codeBox.value = t === 'DEL' ? codeBox.value.slice(0,-1) : (codeBox.value + t.toLowerCase()).slice(0,20);
   drawScreen();
 }
@@ -1312,7 +1394,7 @@ function share(dt){
   sendClock = 0;
   const hp = camera.getWorldPosition(V()), hq = camera.getWorldQuaternion(new THREE.Quaternion());
   const short = a => a.map(n => +n.toFixed(3));
-  send({id:myId, since, n:myName, cos:myCos, curl:hands.filter(h => h.mesh.visible).sort((a,b) => a.side-b.side).map(h => short(h.mesh.userData.curl || [0,0,0])), head:short(pose(hp,hq)), hands:hands.filter(h => h.mesh.visible).sort((a,b) => a.side-b.side).map(h => short(pose(h.mesh.position, h.mesh.quaternion)))});
+  send({id:myId, since, p:pid, n:myName, cos:myCos, curl:hands.filter(h => h.mesh.visible).sort((a,b) => a.side-b.side).map(h => short(h.mesh.userData.curl || [0,0,0])), head:short(pose(hp,hq)), hands:hands.filter(h => h.mesh.visible).sort((a,b) => a.side-b.side).map(h => short(pose(h.mesh.position, h.mesh.quaternion)))});
 }
 
 // ---------- things to do: daily quests, weekly quest, bounce pads ----------
@@ -2259,6 +2341,17 @@ addEventListener('resize', () => {
   camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
 });
+
+// Meta Quest app (immersive PWA): go straight into VR once. Normal visits keep using the VR button.
+(async () => {
+  if (!('getDigitalGoodsService' in window) || !/OculusBrowser/.test(navigator.userAgent) || !navigator.xr) return;
+  try {
+    if (!await navigator.xr.isSessionSupported('immersive-vr') || renderer.xr.isPresenting) return;
+    const session = await navigator.xr.requestSession('immersive-vr',
+      {optionalFeatures:['local-floor','bounded-floor','hand-tracking','layers']}); // same as VRButton
+    await renderer.xr.setSession(session);
+  } catch (e) { console.warn('Auto VR did not start, use the Enter VR button:', e); }
+})();
 </script>
 </body>
 </html>
