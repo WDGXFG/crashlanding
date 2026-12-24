@@ -1,0 +1,20 @@
+
+{
+  "name": "Crash Landing",
+  "short_name": "Crash Landing",
+  "start_url": "https://wdgxfg.github.io/crashlanding/",
+  "scope": "https://wdgxfg.github.io/crashlanding/",
+  "display": "fullscreen",
+  "icons": [
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
